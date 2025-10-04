@@ -1,0 +1,40 @@
+# Python-generated files
+__pycache__/
+*.py[cod]
+build/
+dist/
+wheels/
+*.egg-info/
+
+# Virtual environments
+venv/
+.venv/
+env/
+.env
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+
+# Package management
+uv.lock
+.uv/
+
+# Configuration files
+.gemini.json
+.gemini/
+recipe-chat
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs
+*.log
+
+# OS specific
+.DS_Store
+Thumbs.db
