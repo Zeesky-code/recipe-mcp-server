@@ -1,159 +1,186 @@
-import aiosqlite
-import json
+import asyncpg
 from datetime import datetime
 from typing import List, Dict, Optional
+import os
 
 class RecipeDatabase:
-    def __init__(self, db_path: str = "recipe_assistant.db"):
-        self.db_path = db_path
+    def __init__(self, connection_string: str = None):
+        """
+        Initialize database connection
+        connection_string format: postgresql://user:password@localhost:5432/recipe_db
+        """
+        self.connection_string = connection_string or os.getenv(
+            "DATABASE_URL",
+            "postgresql://localhost:5432/postgres"
+        )
+        self.pool = None
     
     async def initialize(self):
-        """Create database tables if they don't exist"""
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("""
+        """Create connection pool and database tables if they don't exist"""
+        # Create connection pool
+        self.pool = await asyncpg.create_pool(
+            self.connection_string,
+            min_size=1,
+            max_size=10
+        )
+        
+        async with self.pool.acquire() as conn:
+            # Fridge inventory table
+            await conn.execute("""
                 CREATE TABLE IF NOT EXISTS fridge_inventory (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id SERIAL PRIMARY KEY,
                     item_name TEXT NOT NULL UNIQUE,
                     quantity TEXT,
                     unit TEXT,
-                    expiry_date TEXT,
-                    added_date TEXT NOT NULL
+                    expiry_date DATE,
+                    added_date TIMESTAMP NOT NULL DEFAULT NOW()
                 )
             """)
             
-            await db.execute("""
+            # User preferences table
+            await conn.execute("""
                 CREATE TABLE IF NOT EXISTS user_preferences (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id SERIAL PRIMARY KEY,
                     preference_type TEXT NOT NULL,
-                    preference_value TEXT NOT NULL
+                    preference_value TEXT NOT NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+                    UNIQUE(preference_type, preference_value)
                 )
             """)
             
-            await db.execute("""
+            # Recipe history table
+            await conn.execute("""
                 CREATE TABLE IF NOT EXISTS recipe_history (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id SERIAL PRIMARY KEY,
                     recipe_id INTEGER NOT NULL,
                     recipe_title TEXT NOT NULL,
-                    cooked_date TEXT NOT NULL,
-                    rating INTEGER,
+                    cooked_date TIMESTAMP NOT NULL DEFAULT NOW(),
+                    rating INTEGER CHECK (rating >= 1 AND rating <= 5),
                     notes TEXT
                 )
             """)
             
             # Shopping list table
-            await db.execute("""
+            await conn.execute("""
                 CREATE TABLE IF NOT EXISTS shopping_list (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id SERIAL PRIMARY KEY,
                     item_name TEXT NOT NULL,
                     quantity TEXT,
                     unit TEXT,
-                    added_date TEXT NOT NULL,
-                    purchased INTEGER DEFAULT 0
+                    added_date TIMESTAMP NOT NULL DEFAULT NOW(),
+                    purchased BOOLEAN DEFAULT FALSE
                 )
             """)
             
-            await db.commit()
+            # Create indexes for better performance
+            await conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_fridge_item_name 
+                ON fridge_inventory(item_name)
+            """)
+            
+            await conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_recipe_history_date 
+                ON recipe_history(cooked_date DESC)
+            """)
+            
+            await conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_shopping_list_purchased 
+                ON shopping_list(purchased)
+            """)
+    
+    async def close(self):
+        """Close the connection pool"""
+        if self.pool:
+            await self.pool.close()
     
     # === FRIDGE INVENTORY OPERATIONS ===
     
     async def add_to_fridge(self, item_name: str, quantity: str = None, 
                            unit: str = None, expiry_date: str = None) -> Dict:
         """Add or update item in fridge"""
-        async with aiosqlite.connect(self.db_path) as db:
-            added_date = datetime.now().isoformat()
+        async with self.pool.acquire() as conn:
+            # Use UPSERT (INSERT ... ON CONFLICT)
+            await conn.execute("""
+                INSERT INTO fridge_inventory (item_name, quantity, unit, expiry_date, added_date)
+                VALUES ($1, $2, $3, $4, NOW())
+                ON CONFLICT (item_name) 
+                DO UPDATE SET
+                    quantity = EXCLUDED.quantity,
+                    unit = EXCLUDED.unit,
+                    expiry_date = EXCLUDED.expiry_date,
+                    added_date = EXCLUDED.added_date
+            """, item_name.lower(), quantity, unit, expiry_date)
             
-            cursor = await db.execute(
-                "SELECT id FROM fridge_inventory WHERE item_name = ?",
-                (item_name.lower(),)
-            )
-            existing = await cursor.fetchone()
-            
-            if existing:
-                await db.execute("""
-                    UPDATE fridge_inventory 
-                    SET quantity = ?, unit = ?, expiry_date = ?, added_date = ?
-                    WHERE item_name = ?
-                """, (quantity, unit, expiry_date, added_date, item_name.lower()))
-            else:
-                await db.execute("""
-                    INSERT INTO fridge_inventory (item_name, quantity, unit, expiry_date, added_date)
-                    VALUES (?, ?, ?, ?, ?)
-                """, (item_name.lower(), quantity, unit, expiry_date, added_date))
-            
-            await db.commit()
-            return {"success": True, "item": item_name, "action": "updated" if existing else "added"}
+            return {"success": True, "item": item_name, "action": "added/updated"}
     
     async def remove_from_fridge(self, item_name: str) -> Dict:
         """Remove item from fridge"""
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                "DELETE FROM fridge_inventory WHERE item_name = ?",
-                (item_name.lower(),)
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                "DELETE FROM fridge_inventory WHERE item_name = $1",
+                item_name.lower()
             )
-            await db.commit()
             return {"success": True, "item": item_name, "action": "removed"}
     
     async def get_fridge_contents(self) -> List[Dict]:
         """Get all items in fridge"""
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
-            cursor = await db.execute(
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
                 "SELECT * FROM fridge_inventory ORDER BY added_date DESC"
             )
-            rows = await cursor.fetchall()
             return [dict(row) for row in rows]
     
     async def clear_fridge(self) -> Dict:
         """Clear all items from fridge"""
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("DELETE FROM fridge_inventory")
-            await db.commit()
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM fridge_inventory")
             return {"success": True, "action": "cleared"}
+    
+    async def get_expiring_soon(self, days: int = 3) -> List[Dict]:
+        """Get items expiring within specified days"""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch("""
+                SELECT * FROM fridge_inventory 
+                WHERE expiry_date IS NOT NULL 
+                AND expiry_date <= CURRENT_DATE + $1
+                ORDER BY expiry_date ASC
+            """, days)
+            return [dict(row) for row in rows]
     
     # === USER PREFERENCES ===
     
     async def set_preference(self, preference_type: str, preference_value: str) -> Dict:
         """Set user preference (diet, allergies, cuisine, etc.)"""
-        async with aiosqlite.connect(self.db_path) as db:
-            cursor = await db.execute(
-                "SELECT id FROM user_preferences WHERE preference_type = ? AND preference_value = ?",
-                (preference_type, preference_value)
-            )
-            existing = await cursor.fetchone()
-            
-            if not existing:
-                await db.execute(
-                    "INSERT INTO user_preferences (preference_type, preference_value) VALUES (?, ?)",
-                    (preference_type, preference_value)
-                )
-                await db.commit()
+        async with self.pool.acquire() as conn:
+            # Use INSERT ... ON CONFLICT DO NOTHING to avoid duplicates
+            await conn.execute("""
+                INSERT INTO user_preferences (preference_type, preference_value)
+                VALUES ($1, $2)
+                ON CONFLICT (preference_type, preference_value) DO NOTHING
+            """, preference_type, preference_value)
             
             return {"success": True, "preference_type": preference_type, "value": preference_value}
     
     async def get_preferences(self, preference_type: str = None) -> List[Dict]:
         """Get user preferences"""
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
-            
+        async with self.pool.acquire() as conn:
             if preference_type:
-                cursor = await db.execute(
-                    "SELECT * FROM user_preferences WHERE preference_type = ?",
-                    (preference_type,)
+                rows = await conn.fetch(
+                    "SELECT * FROM user_preferences WHERE preference_type = $1",
+                    preference_type
                 )
             else:
-                cursor = await db.execute("SELECT * FROM user_preferences")
+                rows = await conn.fetch("SELECT * FROM user_preferences")
             
-            rows = await cursor.fetchall()
             return [dict(row) for row in rows]
     
     async def remove_preference(self, preference_type: str, preference_value: str) -> Dict:
         """Remove a preference"""
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                "DELETE FROM user_preferences WHERE preference_type = ? AND preference_value = ?",
-                (preference_type, preference_value)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM user_preferences WHERE preference_type = $1 AND preference_value = $2",
+                preference_type, preference_value
             )
-            await db.commit()
             return {"success": True, "removed": preference_value}
     
     # === RECIPE HISTORY ===
@@ -161,62 +188,78 @@ class RecipeDatabase:
     async def add_to_history(self, recipe_id: int, recipe_title: str, 
                             rating: int = None, notes: str = None) -> Dict:
         """Record a cooked recipe"""
-        async with aiosqlite.connect(self.db_path) as db:
-            cooked_date = datetime.now().isoformat()
-            await db.execute("""
+        async with self.pool.acquire() as conn:
+            await conn.execute("""
                 INSERT INTO recipe_history (recipe_id, recipe_title, cooked_date, rating, notes)
-                VALUES (?, ?, ?, ?, ?)
-            """, (recipe_id, recipe_title, cooked_date, rating, notes))
-            await db.commit()
+                VALUES ($1, $2, NOW(), $3, $4)
+            """, recipe_id, recipe_title, rating, notes)
+            
             return {"success": True, "recipe": recipe_title}
     
     async def get_history(self, limit: int = 20) -> List[Dict]:
         """Get cooking history"""
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
-            cursor = await db.execute(
-                "SELECT * FROM recipe_history ORDER BY cooked_date DESC LIMIT ?",
-                (limit,)
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM recipe_history ORDER BY cooked_date DESC LIMIT $1",
+                limit
             )
-            rows = await cursor.fetchall()
             return [dict(row) for row in rows]
+    
+    async def get_recipe_stats(self) -> Dict:
+        """Get cooking statistics"""
+        async with self.pool.acquire() as conn:
+            stats = await conn.fetchrow("""
+                SELECT 
+                    COUNT(*) as total_recipes,
+                    AVG(rating) as avg_rating,
+                    COUNT(DISTINCT DATE(cooked_date)) as days_cooked
+                FROM recipe_history
+                WHERE rating IS NOT NULL
+            """)
+            return dict(stats) if stats else {}
     
     # === SHOPPING LIST ===
     
     async def add_to_shopping_list(self, item_name: str, quantity: str = None, unit: str = None) -> Dict:
         """Add item to shopping list"""
-        async with aiosqlite.connect(self.db_path) as db:
-            added_date = datetime.now().isoformat()
-            await db.execute("""
+        async with self.pool.acquire() as conn:
+            await conn.execute("""
                 INSERT INTO shopping_list (item_name, quantity, unit, added_date)
-                VALUES (?, ?, ?, ?)
-            """, (item_name.lower(), quantity, unit, added_date))
-            await db.commit()
+                VALUES ($1, $2, $3, NOW())
+            """, item_name.lower(), quantity, unit)
+            
             return {"success": True, "item": item_name}
     
     async def get_shopping_list(self) -> List[Dict]:
-        """Get shopping list"""
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
-            cursor = await db.execute(
-                "SELECT * FROM shopping_list WHERE purchased = 0 ORDER BY added_date"
+        """Get shopping list (unpurchased items)"""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM shopping_list WHERE purchased = FALSE ORDER BY added_date"
             )
-            rows = await cursor.fetchall()
             return [dict(row) for row in rows]
     
     async def mark_purchased(self, item_id: int) -> Dict:
         """Mark item as purchased"""
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                "UPDATE shopping_list SET purchased = 1 WHERE id = ?",
-                (item_id,)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE shopping_list SET purchased = TRUE WHERE id = $1",
+                item_id
             )
-            await db.commit()
             return {"success": True, "item_id": item_id}
     
     async def clear_shopping_list(self) -> Dict:
-        """Clear shopping list"""
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("DELETE FROM shopping_list WHERE purchased = 1")
-            await db.commit()
+        """Clear purchased items from shopping list"""
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM shopping_list WHERE purchased = TRUE")
             return {"success": True, "action": "cleared_purchased"}
+    
+    async def add_missing_ingredients_to_shopping_list(self, ingredients: List[str]) -> Dict:
+        """Add multiple ingredients to shopping list at once"""
+        async with self.pool.acquire() as conn:
+            # Use executemany for batch insert
+            await conn.executemany("""
+                INSERT INTO shopping_list (item_name, added_date)
+                VALUES ($1, NOW())
+            """, [(ingredient.lower(),) for ingredient in ingredients])
+            
+            return {"success": True, "added": len(ingredients)}
